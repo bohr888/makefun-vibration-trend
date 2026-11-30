@@ -84,6 +84,42 @@ def split_floor(ys):
     return 0.5 * (s[best_i] + s[best_i + 1])
 
 
+def refine_rise_onset(ta, ya):
+    """For a gradual rise, re-estimate onset by a piecewise fit in log space:
+    constant level before onset, then a line starting at that level.
+    A first crossing of a low threshold fires too early on noisy flat
+    stretches, while this fit only moves when the sustained slope begins.
+    Returns a time, or None if no positive-slope fit exists."""
+    n = len(ta)
+    if n < 20:
+        return None
+    step = 1
+    if n > 400:
+        step = max(1, n // 200)
+    best_i, best_sse = None, None
+    cand = list(range(6, n - 6, step))
+    for _ in range(2):
+        for i in cand:
+            pre = ya[:i]
+            c0 = sum(pre) / len(pre)
+            sse = sum((y - c0) ** 2 for y in pre)
+            xs = [ta[k] - ta[i] for k in range(i, n)]
+            den = sum(x * x for x in xs)
+            if den <= 0:
+                continue
+            b = sum(x * (y - c0) for x, y in zip(xs, ya[i:])) / den
+            if b <= 0:
+                continue
+            sse += sum((y - (c0 + b * x)) ** 2 for x, y in zip(xs, ya[i:]))
+            if best_sse is None or sse < best_sse:
+                best_sse, best_i = sse, i
+        if best_i is None:
+            return None
+        cand = [k for k in range(max(6, best_i - step), min(n - 6, best_i + step + 1))]
+        step = 1
+    return ta[best_i] if best_i is not None else None
+
+
 def classify(ts, vs):
     n = len(ts)
     if n < 4:
@@ -114,7 +150,10 @@ def classify(ts, vs):
         sigma = 0.004
     if sigma > 0.12:
         sigma = 0.12
-    thresh = min(0.12, max(0.055, 1.5 * sigma))
+    # Elevation threshold scales with noise: a small step on a quiet series
+    # is only ~0.08 dex, while a noisy series needs a much wider threshold
+    # or a mere recovery level would look like a persistent step.
+    thresh = min(0.15, max(0.055, 2.5 * sigma))
     cross = max(0.025, 0.8 * sigma)
     if cross > 0.5 * thresh:
         cross = 0.5 * thresh
@@ -225,6 +264,9 @@ def classify(ts, vs):
             slope = num / den if den > 0 else 0.0
             rise_total = slope * (pt[-1] - onset)
             if last_med - first_med > 0.15 and rise_total > 0.15:
+                refined = refine_rise_onset(ta, ya)
+                if refined is not None:
+                    onset = refined
                 return "sustained_rise", float(onset)
             return "step_stable", float(onset)
         return "step_stable", float(onset)
