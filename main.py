@@ -1,0 +1,274 @@
+"""Vibration Trend Classification and Onset Estimation.
+
+Entry for make.fun bounty u-quick-pika-95-7579-vibration-trend-classification-8b5c2a08.
+Pure Python 3.13 standard library, deterministic, no network, no randomness.
+
+Input:  MAKEFUN_INPUT_DIR (default /input) holds one .in file, UTF-8 JSON
+         {"timestamps": [...elapsed days, strictly increasing...],
+          "values": [...positive amplitudes...]} (equal length).
+Output: MAKEFUN_OUTPUT_DIR (default /output) holds <id>.out, one-line JSON
+         {"label": one of sustained_rise|step_stable|spike_recovery|
+                    no_change|insufficient_data,
+          "onset_time": <number> for the three change labels, else null}
+"""
+import json
+import math
+import os
+
+LABELS = ("sustained_rise", "step_stable", "spike_recovery",
+          "no_change", "insufficient_data")
+
+
+def median(xs):
+    s = sorted(xs)
+    n = len(s)
+    if n == 0:
+        return 0.0
+    m = n // 2
+    if n % 2:
+        return s[m]
+    return 0.5 * (s[m - 1] + s[m])
+
+
+def rolling_median(xs, w=5):
+    n = len(xs)
+    half = w // 2
+    out = []
+    for i in range(n):
+        lo = i - half
+        if lo < 0:
+            lo = 0
+        hi = i + half + 1
+        if hi > n:
+            hi = n
+        out.append(median(xs[lo:hi]))
+    return out
+
+
+def deglitch(ts, ys):
+    """Drop isolated single points that deviate far from both neighbours.
+    Returns (ts, ys) with glitch points removed."""
+    n = len(ys)
+    if n < 5:
+        return ts, ys
+    keep_t, keep_y = [], []
+    for i in range(n):
+        neigh = []
+        for j in (i - 2, i - 1, i + 1, i + 2):
+            if 0 <= j < n and j != i:
+                neigh.append(ys[j])
+        med = median(neigh)
+        spread = max(neigh) - min(neigh) if neigh else 0.0
+        if abs(ys[i] - med) > 0.35 and spread < 0.25:
+            continue
+        keep_t.append(ts[i])
+        keep_y.append(ys[i])
+    if len(keep_y) < 5:
+        return ts, ys
+    return keep_t, keep_y
+
+
+def split_floor(ys):
+    """Separate low inactive-floor readings from active readings in log10.
+    The floor forms a tight cluster far below the active level; the split is
+    the largest gap in the sorted log values, required to be >= 0.5 dex
+    (about 3x) and the lower group at most 60% of all points."""
+    s = sorted(ys)
+    best_gap, best_i = 0.0, -1
+    for i in range(len(s) - 1):
+        gap = s[i + 1] - s[i]
+        if gap > best_gap:
+            best_gap, best_i = gap, i
+    if best_gap < 0.5 or best_i < 0 or best_i + 1 > 0.6 * len(s):
+        return None
+    return 0.5 * (s[best_i] + s[best_i + 1])
+
+
+def classify(ts, vs):
+    n = len(ts)
+    if n < 4:
+        return "insufficient_data", None
+    ys = [math.log10(v) if v > 0 else -6.0 for v in vs]
+    cut = split_floor(ys)
+    if cut is None:
+        a_idx = list(range(n))
+    else:
+        a_idx = [i for i in range(n) if ys[i] > cut]
+    if len(a_idx) < 4:
+        a_idx = list(range(n))
+    ta = [ts[i] for i in a_idx]
+    ya = [ys[i] for i in a_idx]
+    # Rule A: fewer than 15 active readings.  Rule B: active span < 14 days.
+    # Glitches count as active here, so use the pre-deglitch active series.
+    if len(ta) < 15 or ta[-1] - ta[0] < 14.0:
+        return "insufficient_data", None
+    ta, ya = deglitch(ta, ya)
+    if len(ta) < 15:
+        return "insufficient_data", None
+    # Robust noise scale of the active log series (from successive diffs).
+    diffs = [ya[i + 1] - ya[i] for i in range(len(ya) - 1)]
+    dmed = median(diffs)
+    mad = median([abs(d - dmed) for d in diffs])
+    sigma = 1.4826 * mad / 1.41421356
+    if sigma < 0.004:
+        sigma = 0.004
+    if sigma > 0.12:
+        sigma = 0.12
+    thresh = min(0.12, max(0.055, 1.5 * sigma))
+    cross = max(0.025, 0.8 * sigma)
+    if cross > 0.5 * thresh:
+        cross = 0.5 * thresh
+    sm = rolling_median(ya, 5)
+    t0 = ta[0]
+    # Baseline: active points in the first 10 days (at least 6 points),
+    # otherwise the first 8 active points.  Median is robust to a short
+    # restart transient at the very start.
+    pre = [y for t, y in zip(ta, ya) if t < t0 + 10.0]
+    if len(pre) >= 6:
+        base = median(pre)
+    else:
+        base = median(ya[:8])
+    late = median(ya[-8:])
+    # Elevated runs of the smoothed series.
+    runs = []
+    i = 0
+    m = len(sm)
+    while i < m:
+        if sm[i] > base + thresh:
+            j = i
+            while j + 1 < m and sm[j + 1] > base + thresh:
+                j += 1
+            runs.append((i, j))
+            i = j + 1
+        else:
+            i += 1
+    # Merge runs separated by a single non-elevated point.
+    merged = []
+    for r in runs:
+        if merged and r[0] - merged[-1][1] <= 2:
+            merged[-1] = (merged[-1][0], r[1])
+        else:
+            merged.append(r)
+    cands = []
+    for (a, b) in merged:
+        seg = sm[a:b + 1]
+        if b - a + 1 < 3:
+            continue
+        if median(seg) - base <= thresh:
+            continue
+        # Ignore a short elevated run confined to the first 10 days that
+        # is followed by a long return to baseline (restart transient).
+        if ta[a] < t0 + 10.0 and ta[b] < t0 + 10.0 and b + 10 < m:
+            after = median(ya[b + 1:b + 11])
+            if abs(after - base) <= thresh:
+                continue
+        cands.append((a, b))
+    if not cands:
+        return "no_change", None
+    # Strongest candidate: largest (level excess) * sqrt(length).
+    def score(ab):
+        a, b = ab
+        return (median(sm[a:b + 1]) - base) * math.sqrt(b - a + 1)
+    a, b = max(cands, key=score)
+    peak = median(sm[a:b + 1])
+    # Onset: first smoothed crossing of base + cross, interpolated in time.
+    onset = ta[a]
+    for k in range(a, b + 1):
+        if sm[k] > base + cross:
+            if k > 0 and sm[k - 1] <= base + cross and sm[k] != sm[k - 1]:
+                frac = (base + cross - sm[k - 1]) / (sm[k] - sm[k - 1])
+                if frac < 0.0:
+                    frac = 0.0
+                if frac > 1.0:
+                    frac = 1.0
+                onset = ta[k - 1] + frac * (ta[k] - ta[k - 1])
+            else:
+                onset = ta[k]
+            break
+    if onset < ts[0]:
+        onset = ts[0]
+    if onset > ts[-1]:
+        onset = ts[-1]
+    # Rule C: a clear upward departure only in the tail, with 2-5 elevated
+    # tail readings, and the tail window shorter than 7 days.
+    if a >= len(ta) - 5:
+        k_tail = len([k for k in range(a, len(ta)) if ya[k] > base + thresh])
+        if 2 <= k_tail <= 5:
+            pre_t = ta[a - 1] if a > 0 else ta[0]
+            mid = 0.5 * (pre_t + ta[a])
+            if ta[-1] - mid < 7.0:
+                return "insufficient_data", None
+    # Confirmed-change requirements: >=6 active readings spanning >=10 days
+    # before onset, and >=7 active readings spanning >=14 days from onset.
+    pre_idx = [k for k in range(len(ta)) if ta[k] < onset]
+    post_idx = [k for k in range(len(ta)) if ta[k] >= onset]
+    if len(pre_idx) >= 1 and len(post_idx) >= 1:
+        pre_span = ta[pre_idx[-1]] - ta[pre_idx[0]] if len(pre_idx) > 1 else 0.0
+        post_span = ta[post_idx[-1]] - ta[post_idx[0]] if len(post_idx) > 1 else 0.0
+        if len(pre_idx) < 6 or pre_span < 10.0 or len(post_idx) < 7 or post_span < 14.0:
+            return "insufficient_data", None
+    # Persistent to the end only if the elevated run reaches near the end.
+    # A spike whose level later returns to baseline must not count here,
+    # even if the late level sits slightly above baseline by noise/drift.
+    persistent = b >= len(ta) - 4
+    if persistent:
+        post = [(ta[k], ya[k]) for k in post_idx]
+        if len(post) >= 6:
+            third = max(2, len(post) // 3)
+            first_med = median([y for _, y in post[:third]])
+            last_med = median([y for _, y in post[-third:]])
+            pt = [t for t, _ in post]
+            py = [y for _, y in post]
+            mt, my = median(pt), median(py)
+            num = sum((t - mt) * (y - my) for t, y in post)
+            den = sum((t - mt) ** 2 for t in pt)
+            slope = num / den if den > 0 else 0.0
+            rise_total = slope * (pt[-1] - onset)
+            if last_med - first_med > 0.15 and rise_total > 0.15:
+                return "sustained_rise", float(onset)
+            return "step_stable", float(onset)
+        return "step_stable", float(onset)
+    # Not persistent: did the level recover to near baseline afterwards?
+    after_idx = [k for k in range(b + 1, len(ta))]
+    if len(after_idx) >= 3:
+        after_med = median([ya[k] for k in after_idx])
+        if after_med < base + 0.5 * (peak - base) and after_med < peak - 0.12:
+            return "spike_recovery", float(onset)
+    # Elevated mid-series without a clear recovery and without persistence
+    # is not a confirmed step; treat a long elevated plateau as a step.
+    if b - a + 1 >= 7 and ta[b] - ta[a] >= 14.0:
+        return "step_stable", float(onset)
+    return "no_change", None
+
+
+def main():
+    in_dir = os.environ.get("MAKEFUN_INPUT_DIR") or "/input"
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
+    if os.path.isfile(in_dir):
+        files = [in_dir]
+        case_id = os.path.splitext(os.path.basename(in_dir))[0]
+    else:
+        names = sorted(f for f in os.listdir(in_dir) if f.endswith(".in"))
+        if not names:
+            return
+        files = [os.path.join(in_dir, names[0])]
+        case_id = names[0][:-3]
+    with open(files[0], "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    ts = [float(x) for x in data["timestamps"]]
+    vs = [float(x) for x in data["values"]]
+    label, onset = classify(ts, vs)
+    if label not in LABELS:
+        label, onset = "no_change", None
+    if label in ("no_change", "insufficient_data"):
+        onset = None
+    elif onset is None:
+        onset = float(ts[0])
+    os.makedirs(out_dir, exist_ok=True)
+    out = {"label": label, "onset_time": (None if onset is None else float(onset))}
+    with open(os.path.join(out_dir, case_id + ".out"), "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(out, separators=(",", ":")))
+
+
+if __name__ == "__main__":
+    main()
