@@ -86,10 +86,7 @@ def split_floor(ys):
 
 def refine_rise_onset(ta, ya):
     """For a gradual rise, re-estimate onset by a piecewise fit in log space:
-    constant level before onset, then a line starting at that level.
-    A first crossing of a low threshold fires too early on noisy flat
-    stretches, while this fit only moves when the sustained slope begins.
-    Returns a time, or None if no positive-slope fit exists."""
+    constant level before onset, then a line starting at that level."""
     n = len(ta)
     if n < 20:
         return None
@@ -118,6 +115,31 @@ def refine_rise_onset(ta, ya):
         cand = [k for k in range(max(6, best_i - step), min(n - 6, best_i + step + 1))]
         step = 1
     return ta[best_i] if best_i is not None else None
+
+
+def rise_onset_by_extrapolation(ta, ya, base, onset0):
+    """For a gradual (often accelerating) rise, fit a line to the clearly
+    elevated late points in log space and extrapolate it back to the
+    baseline level.  The intersection is the onset: a first crossing of a
+    low threshold fires far too early on flat, noisy stretches."""
+    pts = [(t, y) for t, y in zip(ta, ya) if y > base + 0.2 and t >= onset0]
+    if len(pts) < 5:
+        return None
+    mt = sum(t for t, _ in pts) / len(pts)
+    my = sum(y for _, y in pts) / len(pts)
+    den = sum((t - mt) ** 2 for t, _ in pts)
+    if den <= 0:
+        return None
+    b = sum((t - mt) * (y - my) for t, y in pts) / den
+    if b <= 0.002:
+        return None
+    a = my - b * mt
+    t_on = (base - a) / b
+    if t_on < ta[0] or t_on > ta[-1]:
+        return None
+    if onset0 - 15.0 <= t_on <= onset0 + 30.0:
+        return t_on
+    return None
 
 
 def classify(ts, vs):
@@ -168,23 +190,27 @@ def classify(ts, vs):
     else:
         base = median(ya[:8])
     late = median(ya[-8:])
-    # Elevated runs of the smoothed series.
+    # Elevated runs of the smoothed series.  A long gap with no readings
+    # (>20 days) breaks a run: a spike followed by a long gap and then a
+    # recovery must not be merged into one run reaching the end.
     runs = []
     i = 0
     m = len(sm)
     while i < m:
         if sm[i] > base + thresh:
             j = i
-            while j + 1 < m and sm[j + 1] > base + thresh:
+            while (j + 1 < m and sm[j + 1] > base + thresh
+                   and ta[j + 1] - ta[j] <= 20.0):
                 j += 1
             runs.append((i, j))
             i = j + 1
         else:
             i += 1
-    # Merge runs separated by a single non-elevated point.
+    # Merge runs separated by a single non-elevated point, not across gaps.
     merged = []
     for r in runs:
-        if merged and r[0] - merged[-1][1] <= 2:
+        if (merged and r[0] - merged[-1][1] <= 2
+                and ta[r[0]] - ta[merged[-1][1]] <= 20.0):
             merged[-1] = (merged[-1][0], r[1])
         else:
             merged.append(r)
@@ -246,9 +272,17 @@ def classify(ts, vs):
         post_span = ta[post_idx[-1]] - ta[post_idx[0]] if len(post_idx) > 1 else 0.0
         if len(pre_idx) < 6 or pre_span < 10.0 or len(post_idx) < 7 or post_span < 14.0:
             return "insufficient_data", None
+    # Baseline just before this segment: the level may drift slowly, so a
+    # recovery is judged against the pre-segment level, not the level in
+    # the first 10 days.
+    pre_vals = [ya[k] for k in range(len(ta)) if ta[a] - 25.0 <= ta[k] < ta[a]]
+    if len(pre_vals) >= 5:
+        base_pre = median(pre_vals)
+    elif a >= 3:
+        base_pre = median(ya[max(0, a - 8):a])
+    else:
+        base_pre = base
     # Persistent to the end only if the elevated run reaches near the end.
-    # A spike whose level later returns to baseline must not count here,
-    # even if the late level sits slightly above baseline by noise/drift.
     persistent = b >= len(ta) - 4
     if persistent:
         post = [(ta[k], ya[k]) for k in post_idx]
@@ -264,18 +298,35 @@ def classify(ts, vs):
             slope = num / den if den > 0 else 0.0
             rise_total = slope * (pt[-1] - onset)
             if last_med - first_med > 0.15 and rise_total > 0.15:
-                refined = refine_rise_onset(ta, ya)
-                if refined is not None:
-                    onset = refined
+                extrap = rise_onset_by_extrapolation(ta, ya, base, onset)
+                if extrap is not None:
+                    onset = extrap
+                else:
+                    refined = refine_rise_onset(ta, ya)
+                    if refined is not None:
+                        onset = refined
                 return "sustained_rise", float(onset)
             return "step_stable", float(onset)
         return "step_stable", float(onset)
-    # Not persistent: did the level recover to near baseline afterwards?
+    # Not persistent: did the level recover to near the pre-segment level?
     after_idx = [k for k in range(b + 1, len(ta))]
     if len(after_idx) >= 3:
         after_med = median([ya[k] for k in after_idx])
-        if after_med < base + 0.5 * (peak - base) and after_med < peak - 0.12:
-            return "spike_recovery", float(onset)
+        if after_med < base_pre + 0.5 * (peak - base_pre) and after_med < peak - 0.12:
+            # Spike onset: first crossing of the midpoint between the
+            # pre-segment baseline and the spike level.
+            mid = base_pre + 0.5 * (peak - base_pre)
+            onset2 = onset
+            for k in range(a, b + 1):
+                if sm[k] > mid:
+                    if k > 0 and sm[k - 1] <= mid and sm[k] != sm[k - 1]:
+                        frac = (mid - sm[k - 1]) / (sm[k] - sm[k - 1])
+                        frac = max(0.0, min(1.0, frac))
+                        onset2 = ta[k - 1] + frac * (ta[k] - ta[k - 1])
+                    else:
+                        onset2 = ta[k]
+                    break
+            return "spike_recovery", float(onset2)
     # Elevated mid-series without a clear recovery and without persistence
     # is not a confirmed step; treat a long elevated plateau as a step.
     if b - a + 1 >= 7 and ta[b] - ta[a] >= 14.0:
