@@ -120,9 +120,7 @@ def refine_rise_onset(ta, ya):
 def rise_onset_by_level_crossing(ta, ya, sm, base):
     """Onset of a gradual rise from a level crossing and the late slope.
     Find the first time the smoothed level crosses base + 0.15 dex, then
-    step back by 0.15 / (late slope).  For a linear rise this is exact.
-    For an accelerating rise the late slope is the right slope: a line
-    fitted to all late points underestimates it and pushes onset early."""
+    step back by 0.15 / (late slope)."""
     level = base + 0.15
     tc = None
     for k in range(len(sm)):
@@ -149,6 +147,35 @@ def rise_onset_by_level_crossing(ta, ya, sm, base):
         return None
     t_on = tc - 0.15 / b
     if t_on < ta[0] or t_on > tc:
+        return None
+    return t_on
+
+
+def rise_onset_by_late_line(ta, ya, base):
+    """Onset of a gradual rise from the late segment only.  Fit a line to
+    the last 20 days (the clearly accelerated segment) in log space and
+    intersect it with the early baseline (median of the first 30 days).
+    Mixing in the transition segment dilutes the slope and pushes the
+    intersection far too early, and a first crossing of a low threshold
+    fires on pre-onset drift, so neither anchor is used here."""
+    early = [y for t, y in zip(ta, ya) if t < ta[0] + 30.0]
+    b0 = median(early) if len(early) >= 6 else base
+    pts = [(t, y) for t, y in zip(ta, ya) if t >= ta[-1] - 20.0]
+    if len(pts) < 5:
+        pts = list(zip(ta[-8:], ya[-8:]))
+    if len(pts) < 5:
+        return None
+    mt = sum(t for t, _ in pts) / len(pts)
+    my = sum(y for _, y in pts) / len(pts)
+    den = sum((t - mt) ** 2 for t, _ in pts)
+    if den <= 0:
+        return None
+    b = sum((t - mt) * (y - my) for t, y in pts) / den
+    if b <= 0.003:
+        return None
+    a = my - b * mt
+    t_on = (b0 - a) / b
+    if t_on < ta[0] + 5.0 or t_on > ta[-1] - 5.0:
         return None
     return t_on
 
@@ -309,13 +336,17 @@ def classify(ts, vs):
             slope = num / den if den > 0 else 0.0
             rise_total = slope * (pt[-1] - onset)
             if last_med - first_med > 0.15 and rise_total > 0.15:
-                crossing = rise_onset_by_level_crossing(ta, ya, sm, base)
-                if crossing is not None:
-                    onset = crossing
+                late_line = rise_onset_by_late_line(ta, ya, base)
+                if late_line is not None:
+                    onset = late_line
                 else:
-                    refined = refine_rise_onset(ta, ya)
-                    if refined is not None:
-                        onset = refined
+                    crossing = rise_onset_by_level_crossing(ta, ya, sm, base)
+                    if crossing is not None:
+                        onset = crossing
+                    else:
+                        refined = refine_rise_onset(ta, ya)
+                        if refined is not None:
+                            onset = refined
                 return "sustained_rise", float(onset)
             return "step_stable", float(onset)
         return "step_stable", float(onset)
