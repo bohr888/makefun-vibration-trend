@@ -184,8 +184,11 @@ def rise_onset_by_slope_change(ta, ya, base):
     difference divided by the 11 days between the window centres.
     Onset is the first time this centred slope exceeds 0.65 times the
     late slope (fitted to the last 20 days) while the after level is
-    clearly above baseline.  Early drift has a much smaller centred
-    slope, and no straight-line extrapolation is used."""
+    clearly above baseline (at least 0.18 dex).  The 0.18 dex gate
+    matters: a slow pre-onset drift can already lift the after level
+    by ~0.15 dex, so a 0.15 gate fires on the drift, not on the rise.
+    Early drift has a much smaller centred slope, and no straight-line
+    extrapolation is used."""
     pts = [(t, y) for t, y in zip(ta, ya) if t >= ta[-1] - 20.0]
     if len(pts) < 5:
         pts = list(zip(ta[-8:], ya[-8:]))
@@ -209,7 +212,7 @@ def rise_onset_by_slope_change(ta, ya, base):
         post = [y for t, y in zip(ta, ya) if tau + 2.0 <= t < tau + 9.0]
         if len(pre) < 3 or len(post) < 3:
             continue
-        if median(post) - base <= 0.15:
+        if median(post) - base <= 0.18:
             continue
         if (median(post) - median(pre)) / 11.0 > thresh:
             return tau
