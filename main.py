@@ -153,11 +153,8 @@ def rise_onset_by_level_crossing(ta, ya, sm, base):
 
 def rise_onset_by_late_line(ta, ya, base):
     """Onset of a gradual rise from the late segment only.  Fit a line to
-    the last 20 days (the clearly accelerated segment) in log space and
-    intersect it with the early baseline (median of the first 30 days).
-    Mixing in the transition segment dilutes the slope and pushes the
-    intersection far too early, and a first crossing of a low threshold
-    fires on pre-onset drift, so neither anchor is used here."""
+    the last 20 days in log space and intersect it with the early baseline
+    (median of the first 30 days)."""
     early = [y for t, y in zip(ta, ya) if t < ta[0] + 30.0]
     b0 = median(early) if len(early) >= 6 else base
     pts = [(t, y) for t, y in zip(ta, ya) if t >= ta[-1] - 20.0]
@@ -178,6 +175,45 @@ def rise_onset_by_late_line(ta, ya, base):
     if t_on < ta[0] + 5.0 or t_on > ta[-1] - 5.0:
         return None
     return t_on
+
+
+def rise_onset_by_slope_change(ta, ya, base):
+    """Onset of a gradual rise from a local slope change.  Compare the
+    median log level in the 10 days before a candidate time (excluding
+    5 days either side) with the 10 days after it; the slope is that
+    difference divided by the 20 days between the window centres.
+    Onset is the first time this centred slope exceeds half the late
+    slope (fitted to the last 20 days) while the after level is clearly
+    above baseline.  Early drift has a much smaller centred slope, and
+    no straight-line extrapolation is used."""
+    pts = [(t, y) for t, y in zip(ta, ya) if t >= ta[-1] - 20.0]
+    if len(pts) < 5:
+        pts = list(zip(ta[-8:], ya[-8:]))
+    if len(pts) < 5:
+        return None
+    mt = sum(t for t, _ in pts) / len(pts)
+    my = sum(y for _, y in pts) / len(pts)
+    den = sum((t - mt) ** 2 for t, _ in pts)
+    if den <= 0:
+        return None
+    b_late = sum((t - mt) * (y - my) for t, y in pts) / den
+    if b_late <= 0.004:
+        return None
+    thresh = 0.5 * b_late
+    taus = ta
+    if len(taus) > 500:
+        step = max(1, len(taus) // 200)
+        taus = taus[::step]
+    for tau in taus:
+        pre = [y for t, y in zip(ta, ya) if tau - 15.0 <= t < tau - 5.0]
+        post = [y for t, y in zip(ta, ya) if tau + 5.0 <= t < tau + 15.0]
+        if len(pre) < 3 or len(post) < 3:
+            continue
+        if median(post) - base <= 0.15:
+            continue
+        if (median(post) - median(pre)) / 20.0 > thresh:
+            return tau
+    return None
 
 
 def classify(ts, vs):
@@ -336,17 +372,21 @@ def classify(ts, vs):
             slope = num / den if den > 0 else 0.0
             rise_total = slope * (pt[-1] - onset)
             if last_med - first_med > 0.15 and rise_total > 0.15:
-                late_line = rise_onset_by_late_line(ta, ya, base)
-                if late_line is not None:
-                    onset = late_line
+                slope_change = rise_onset_by_slope_change(ta, ya, base)
+                if slope_change is not None:
+                    onset = slope_change
                 else:
-                    crossing = rise_onset_by_level_crossing(ta, ya, sm, base)
-                    if crossing is not None:
-                        onset = crossing
+                    late_line = rise_onset_by_late_line(ta, ya, base)
+                    if late_line is not None:
+                        onset = late_line
                     else:
-                        refined = refine_rise_onset(ta, ya)
-                        if refined is not None:
-                            onset = refined
+                        crossing = rise_onset_by_level_crossing(ta, ya, sm, base)
+                        if crossing is not None:
+                            onset = crossing
+                        else:
+                            refined = refine_rise_onset(ta, ya)
+                            if refined is not None:
+                                onset = refined
                 return "sustained_rise", float(onset)
             return "step_stable", float(onset)
         return "step_stable", float(onset)
