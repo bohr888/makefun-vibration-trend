@@ -182,11 +182,10 @@ def rise_onset_by_slope_change(ta, ya, base):
     median log level in the 7 days before a candidate time (excluding
     2 days either side) with the 7 days after it; the slope is that
     difference divided by the 11 days between the window centres.
-    Onset is the first time this centred slope exceeds half the late
-    slope (fitted to the last 20 days) while the after level is clearly
-    above baseline.  A wide 20-day window lags the true acceleration
-    point, so the narrower window is used here.  Early drift has a much
-    smaller centred slope, and no straight-line extrapolation is used."""
+    Onset is the first time this centred slope exceeds 0.65 times the
+    late slope (fitted to the last 20 days) while the after level is
+    clearly above baseline.  Early drift has a much smaller centred
+    slope, and no straight-line extrapolation is used."""
     pts = [(t, y) for t, y in zip(ta, ya) if t >= ta[-1] - 20.0]
     if len(pts) < 5:
         pts = list(zip(ta[-8:], ya[-8:]))
@@ -200,7 +199,7 @@ def rise_onset_by_slope_change(ta, ya, base):
     b_late = sum((t - mt) * (y - my) for t, y in pts) / den
     if b_late <= 0.004:
         return None
-    thresh = 0.5 * b_late
+    thresh = 0.65 * b_late
     taus = ta
     if len(taus) > 500:
         step = max(1, len(taus) // 200)
