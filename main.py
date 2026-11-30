@@ -179,13 +179,14 @@ def rise_onset_by_late_line(ta, ya, base):
 
 def rise_onset_by_slope_change(ta, ya, base):
     """Onset of a gradual rise from a local slope change.  Compare the
-    median log level in the 10 days before a candidate time (excluding
-    5 days either side) with the 10 days after it; the slope is that
-    difference divided by the 20 days between the window centres.
+    median log level in the 7 days before a candidate time (excluding
+    2 days either side) with the 7 days after it; the slope is that
+    difference divided by the 11 days between the window centres.
     Onset is the first time this centred slope exceeds half the late
     slope (fitted to the last 20 days) while the after level is clearly
-    above baseline.  Early drift has a much smaller centred slope, and
-    no straight-line extrapolation is used."""
+    above baseline.  A wide 20-day window lags the true acceleration
+    point, so the narrower window is used here.  Early drift has a much
+    smaller centred slope, and no straight-line extrapolation is used."""
     pts = [(t, y) for t, y in zip(ta, ya) if t >= ta[-1] - 20.0]
     if len(pts) < 5:
         pts = list(zip(ta[-8:], ya[-8:]))
@@ -205,13 +206,13 @@ def rise_onset_by_slope_change(ta, ya, base):
         step = max(1, len(taus) // 200)
         taus = taus[::step]
     for tau in taus:
-        pre = [y for t, y in zip(ta, ya) if tau - 15.0 <= t < tau - 5.0]
-        post = [y for t, y in zip(ta, ya) if tau + 5.0 <= t < tau + 15.0]
+        pre = [y for t, y in zip(ta, ya) if tau - 9.0 <= t < tau - 2.0]
+        post = [y for t, y in zip(ta, ya) if tau + 2.0 <= t < tau + 9.0]
         if len(pre) < 3 or len(post) < 3:
             continue
         if median(post) - base <= 0.15:
             continue
-        if (median(post) - median(pre)) / 20.0 > thresh:
+        if (median(post) - median(pre)) / 11.0 > thresh:
             return tau
     return None
 
