@@ -117,12 +117,26 @@ def refine_rise_onset(ta, ya):
     return ta[best_i] if best_i is not None else None
 
 
-def rise_onset_by_extrapolation(ta, ya, base, onset0):
-    """For a gradual (often accelerating) rise, fit a line to the clearly
-    elevated late points in log space and extrapolate it back to the
-    baseline level.  The intersection is the onset: a first crossing of a
-    low threshold fires far too early on flat, noisy stretches."""
-    pts = [(t, y) for t, y in zip(ta, ya) if y > base + 0.2 and t >= onset0]
+def rise_onset_by_level_crossing(ta, ya, sm, base):
+    """Onset of a gradual rise from a level crossing and the late slope.
+    Find the first time the smoothed level crosses base + 0.15 dex, then
+    step back by 0.15 / (late slope).  For a linear rise this is exact.
+    For an accelerating rise the late slope is the right slope: a line
+    fitted to all late points underestimates it and pushes onset early."""
+    level = base + 0.15
+    tc = None
+    for k in range(len(sm)):
+        if sm[k] > level:
+            if k > 0 and sm[k - 1] <= level and sm[k] != sm[k - 1]:
+                frac = (level - sm[k - 1]) / (sm[k] - sm[k - 1])
+                frac = max(0.0, min(1.0, frac))
+                tc = ta[k - 1] + frac * (ta[k] - ta[k - 1])
+            else:
+                tc = ta[k]
+            break
+    if tc is None:
+        return None
+    pts = [(t, y) for t, y in zip(ta, ya) if y > base + 0.3]
     if len(pts) < 5:
         return None
     mt = sum(t for t, _ in pts) / len(pts)
@@ -133,13 +147,10 @@ def rise_onset_by_extrapolation(ta, ya, base, onset0):
     b = sum((t - mt) * (y - my) for t, y in pts) / den
     if b <= 0.002:
         return None
-    a = my - b * mt
-    t_on = (base - a) / b
-    if t_on < ta[0] or t_on > ta[-1]:
+    t_on = tc - 0.15 / b
+    if t_on < ta[0] or t_on > tc:
         return None
-    if onset0 - 15.0 <= t_on <= onset0 + 30.0:
-        return t_on
-    return None
+    return t_on
 
 
 def classify(ts, vs):
@@ -298,9 +309,9 @@ def classify(ts, vs):
             slope = num / den if den > 0 else 0.0
             rise_total = slope * (pt[-1] - onset)
             if last_med - first_med > 0.15 and rise_total > 0.15:
-                extrap = rise_onset_by_extrapolation(ta, ya, base, onset)
-                if extrap is not None:
-                    onset = extrap
+                crossing = rise_onset_by_level_crossing(ta, ya, sm, base)
+                if crossing is not None:
+                    onset = crossing
                 else:
                     refined = refine_rise_onset(ta, ya)
                     if refined is not None:
